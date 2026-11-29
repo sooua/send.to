@@ -283,21 +283,23 @@ textarea:focus-visible {
   to   { transform: translateX(100%); }
 }
 
-.animate-on-scroll {
+/* Hidden only after JS opts in. Without that class the page stays readable
+   when scripts fail or the visitor prefers less motion. */
+html.motion .animate-on-scroll {
   opacity: 0;
   transform: translateY(12px);
   transition: opacity 0.5s ease-out, transform 0.5s ease-out;
 }
-.animate-on-scroll.is-visible {
+html.motion .animate-on-scroll.is-visible {
   opacity: 1;
-  transform: translateY(0);
+  transform: none;
 }
-.stagger-1 { transition-delay: 40ms; }
-.stagger-2 { transition-delay: 80ms; }
-.stagger-3 { transition-delay: 120ms; }
-.stagger-4 { transition-delay: 160ms; }
-.stagger-5 { transition-delay: 200ms; }
-.stagger-6 { transition-delay: 240ms; }
+html.motion .stagger-1 { transition-delay: 40ms; }
+html.motion .stagger-2 { transition-delay: 80ms; }
+html.motion .stagger-3 { transition-delay: 120ms; }
+html.motion .stagger-4 { transition-delay: 160ms; }
+html.motion .stagger-5 { transition-delay: 200ms; }
+html.motion .stagger-6 { transition-delay: 240ms; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
@@ -305,5 +307,5 @@ textarea:focus-visible {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
-  .animate-on-scroll { opacity: 1 !important; transform: none !important; }
+  html.motion .animate-on-scroll { opacity: 1 !important; transform: none !important; }
 }

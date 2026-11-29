@@ -33,6 +33,21 @@ func (s *Server) previewHandler(w http.ResponseWriter, r *http.Request) {
 	metadata, err := s.checkMetadata(r.Context(), token, filename)
 
 	if err != nil {
+		// A browser that opens a dead link should get the preview page, which
+		// explains that the file is gone and offers a way back. A bare
+		// "Not Found" left people on a blank response. curl does not send
+		// text/html, so it never reaches this handler.
+		if page := s.previewPagePath(); page != "" {
+			body, readErr := os.ReadFile(page)
+			if readErr == nil {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-store")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write(body)
+				return
+			}
+		}
+
 		s.logger.Error("Error metadata", "error", err)
 		s.httpError(w, r, http.StatusNotFound, msgNotFound)
 		return
@@ -200,6 +215,21 @@ func (s *Server) previewPagePath() string {
 	return page
 }
 
+// setObjectHeaders tells a client what the stored object is, without making
+// them guess from Content-Type. Password-protected uploads are stored as
+// text/plain, which is also what an ordinary .txt looks like.
+func setObjectHeaders(w http.ResponseWriter, m metadata) {
+	remainingDownloads, remainingDays := m.remainingLimitHeaderValues()
+	w.Header().Set("X-Remaining-Downloads", remainingDownloads)
+	w.Header().Set("X-Remaining-Days", remainingDays)
+	if m.Encrypted {
+		w.Header().Set("X-Encrypted", "1")
+		w.Header().Set("X-Original-Size", strconv.FormatInt(m.ContentLength, 10))
+		return
+	}
+	w.Header().Set("X-Encrypted", "0")
+}
+
 func (s *Server) headHandler(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 
@@ -235,14 +265,11 @@ func (s *Server) headHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	remainingDownloads, remainingDays := metadata.remainingLimitHeaderValues()
-
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Length", strconv.FormatUint(contentLength, 10))
 	w.Header().Set("Connection", "close")
 	w.Header().Set("Cache-Control", s.cacheControl(metadata))
-	w.Header().Set("X-Remaining-Downloads", remainingDownloads)
-	w.Header().Set("X-Remaining-Days", remainingDays)
+	setObjectHeaders(w, metadata)
 	w.Header().Set("Vary", "Range, Referer, X-Decrypt-Password")
 
 	if s.storage.IsRangeSupported() {
@@ -320,12 +347,9 @@ func (s *Server) getHandler(w http.ResponseWriter, r *http.Request) {
 		disposition = "attachment"
 	}
 
-	remainingDownloads, remainingDays := metadata.remainingLimitHeaderValues()
-
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`%s; filename="%s"`, disposition, filename))
 	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Remaining-Downloads", remainingDownloads)
-	w.Header().Set("X-Remaining-Days", remainingDays)
+	setObjectHeaders(w, metadata)
 
 	reader, err = attachDecryptionReader(reader, password)
 	if err != nil {

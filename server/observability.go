@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -135,13 +137,21 @@ func (s *Server) metricsHandler(w http.ResponseWriter, _ *http.Request) {
 	}
 }
 
-// qrHandler renders a QR code for a share link. The web UI has no QR library
-// of its own; reusing the encoder already vendored for the preview pages keeps
-// the frontend bundle unchanged.
+// qrHandler renders a QR code for a share link that has no fragment.
+// An end-to-end link keeps its decryption key in the fragment. Encoding that
+// key into this query string would put it in access logs and in the public
+// cache of the PNG, so those codes are drawn in the browser instead.
 func (s *Server) qrHandler(w http.ResponseWriter, r *http.Request) {
 	target := r.URL.Query().Get("url")
 	if target == "" {
 		s.httpError(w, r, http.StatusBadRequest, msgQRMissingURL)
+		return
+	}
+
+	parsed, err := url.Parse(target)
+	if err != nil || parsed.Fragment != "" || strings.Contains(target, "#") {
+		w.Header().Set("Cache-Control", "no-store")
+		s.httpError(w, r, http.StatusBadRequest, msgQRFragment)
 		return
 	}
 

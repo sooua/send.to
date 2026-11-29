@@ -62,7 +62,9 @@ const translationsJson = JSON.stringify(translations);
         if (!dict) return;
         document.querySelectorAll("[data-i18n]").forEach(function (el) {
           const key = el.getAttribute("data-i18n");
-          if (key && dict[key]) el.textContent = dict[key];
+          // Replacing textContent would delete icons and other child elements.
+          if (!key || !dict[key] || el.children.length > 0) return;
+          el.textContent = dict[key];
         });
       })();
     </script>
@@ -71,12 +73,8 @@ const translationsJson = JSON.stringify(translations);
     <script is:inline>
       (function () {
         function init() {
-          if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-            document.querySelectorAll(".animate-on-scroll").forEach(function (el) {
-              el.classList.add("is-visible");
-            });
-            return;
-          }
+          if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+          document.documentElement.classList.add("motion");
           const observer = new IntersectionObserver(
             function (entries) {
               entries.forEach(function (entry) {

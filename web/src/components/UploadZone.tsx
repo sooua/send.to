@@ -26,6 +26,8 @@ import {
 } from "lucide-react";
 import { translations, defaultLang, type Lang } from "../i18n/translations";
 import { encrypt as e2eEncrypt, generateKey, encodeKey, encryptedSize } from "../lib/e2e";
+import { downloadCommand, isE2ELink, shellQuote } from "../lib/share";
+import ShareQr from "./ShareQr";
 
 const API_BASE = (import.meta as any).env?.PUBLIC_API_URL || "";
 const MAX_UPLOAD_BYTES = Number((import.meta as any).env?.PUBLIC_MAX_UPLOAD_BYTES) || 0;
@@ -42,6 +44,16 @@ interface UploadResult {
   encrypted: boolean;
   expiresAt?: string;
   maxDownloads?: number;
+  /** Present only on the live result. saveHistory strips it before localStorage. */
+  password?: string;
+  /** A collection is one link for several files. Deleting it leaves the files. */
+  kind?: "file" | "collection";
+}
+
+interface CollectionLink {
+  url: string;
+  deleteUrl: string;
+  count: number;
 }
 
 interface HistoryEntry extends UploadResult {
@@ -52,6 +64,7 @@ type ItemStatus = "queued" | "uploading" | "done" | "error";
 
 interface QueueItem {
   id: string;
+  batchId: string;
   file: globalThis.File;
   status: ItemStatus;
   progress: number;
@@ -110,10 +123,14 @@ function truncateMiddle(s: string, max = 40): string {
   return `${s.slice(0, head)}…${s.slice(-tail)}`;
 }
 
-// Shell-quote a value that goes into a copyable curl command, so a filename
-// containing spaces or quotes cannot break (or extend) the command.
-function shellQuote(value: string): string {
-  return `'${value.replace(/'/g, `'\\''`)}'`;
+const MAX_EXPIRY_DAYS = 36500;
+
+/** Empty means "no limit". Anything else must be a positive integer the server accepts. */
+function invalidPositiveInt(value: string, max?: number): boolean {
+  if (value === "") return false;
+  if (!/^[1-9]\d*$/.test(value)) return true;
+  if (max !== undefined && Number(value) > max) return true;
+  return false;
 }
 
 async function copyText(text: string): Promise<boolean> {
@@ -154,7 +171,11 @@ function loadHistory(): HistoryEntry[] {
 
 function saveHistory(entries: HistoryEntry[]) {
   try {
-    localStorage.setItem(HISTORY_KEY, JSON.stringify(entries.slice(0, HISTORY_LIMIT)));
+    const stored = entries.slice(0, HISTORY_LIMIT).map((entry) => {
+      const { password: _password, ...rest } = entry;
+      return rest;
+    });
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(stored));
   } catch {
     // Quota or private-mode failures are not worth interrupting an upload for.
   }
@@ -214,9 +235,15 @@ function uploadFile(
   // Set when the payload was encrypted here; appended to the returned URL as a
   // fragment, which the browser never puts on the wire.
   body?: Blob,
-  fragmentKey?: string
+  fragmentKey?: string,
+  isCancelled?: () => boolean
 ): Promise<UploadResult> {
   return new Promise((resolve, reject) => {
+    if (isCancelled?.()) {
+      reject(new Error("aborted"));
+      return;
+    }
+
     const xhr = new XMLHttpRequest();
     registerXhr(xhr);
 
@@ -240,9 +267,11 @@ function uploadFile(
 
       // The server answers JSON when asked; fall back to the historical
       // plain-text URL + X-Url-Delete header so an older backend still works.
+      const finish = (result: UploadResult) => resolve(withPassword(result, options, fragmentKey));
+
       try {
         const parsed = JSON.parse(xhr.responseText);
-        resolve({
+        finish({
           url: parsed.url + (fragmentKey ? "#k=" + fragmentKey : ""),
           deleteUrl: parsed.delete_url || "",
           filename: parsed.filename || file.name,
@@ -252,12 +281,12 @@ function uploadFile(
           maxDownloads: parsed.max_downloads,
         });
       } catch {
-        resolve({
+        finish({
           url: (xhr.responseText || "").trim() + (fragmentKey ? "#k=" + fragmentKey : ""),
           deleteUrl: xhr.getResponseHeader("X-Url-Delete") || "",
           filename: file.name,
           size: file.size,
-          encrypted: Boolean(options.password) || Boolean(fragmentKey),
+          encrypted: (Boolean(options.password) && !fragmentKey) || Boolean(fragmentKey),
         });
       }
     };
@@ -270,16 +299,36 @@ function uploadFile(
       reject(new Error("aborted"));
     };
 
+    // A cancel that landed while the browser was encrypting must not start
+    // the request. Aborting before send rejects via onabort.
+    if (isCancelled?.()) {
+      xhr.abort();
+      return;
+    }
+
     xhr.open("PUT", `${API_BASE}/${encodeURIComponent(file.name)}`);
     xhr.setRequestHeader("Content-Type", file.type || "application/octet-stream");
     xhr.setRequestHeader("Accept", "application/json");
 
     if (options.expiryDays) xhr.setRequestHeader("Max-Days", options.expiryDays);
     if (options.maxDownloads) xhr.setRequestHeader("Max-Downloads", options.maxDownloads);
-    if (options.password) xhr.setRequestHeader("X-Encrypt-Password", options.password);
+    // End-to-end files are already ciphertext. Wrapping them again in OpenPGP
+    // produces a file neither the link key nor the password can open alone.
+    if (options.password && !fragmentKey) {
+      xhr.setRequestHeader("X-Encrypt-Password", options.password);
+    }
 
     xhr.send(body ?? file);
   });
+}
+
+function withPassword(
+  result: UploadResult,
+  options: UploadOptions,
+  fragmentKey?: string
+): UploadResult {
+  if (fragmentKey || !options.password) return result;
+  return { ...result, password: options.password };
 }
 
 function CopyRow({
@@ -336,11 +385,20 @@ function UploadZoneInner() {
   const [showQr, setShowQr] = useState<string | null>(null);
   const [options, setOptions] = useState<UploadOptions>(defaultOptions);
   const [deleting, setDeleting] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [encrypting, setEncrypting] = useState<string | null>(null);
+  const [bundle, setBundle] = useState<CollectionLink | null>(null);
+  const [bundlePending, setBundlePending] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const xhrRef = useRef<XMLHttpRequest | null>(null);
   const runningRef = useRef(false);
+  const collectedRef = useRef(new Set<string>());
+  // Bumped when the result panel is dismissed. A collection request that
+  // started earlier must not paint its link onto the next upload.
+  const viewEpoch = useRef(0);
+  const resultsHeadingRef = useRef<HTMLHeadingElement>(null);
+  const resultCountRef = useRef(0);
   // The drain loop needs the live queue, so every mutation site updates this
   // ref alongside the state. It is never written during render.
   const queueRef = useRef<QueueItem[]>([]);
@@ -389,6 +447,81 @@ function UploadZoneInner() {
     setQueue((prev) => prev.map((item) => (item.id === id ? { ...item, ...patch } : item)));
   }, []);
 
+  // Several files dropped together become one collection link once they have
+  // all finished. End-to-end links are left out: the key lives in the fragment,
+  // and a collection stores only the path.
+  const maybeCollect = useCallback(
+    async (batchId: string) => {
+      if (collectedRef.current.has(batchId)) return;
+
+      const epoch = viewEpoch.current;
+      const batch = queueRef.current.filter((q) => q.batchId === batchId);
+      if (batch.some((q) => q.status === "queued" || q.status === "uploading")) return;
+
+      // Password files are stored as OpenPGP armor. The zip route does not
+      // send X-Decrypt-Password, so a bundle of them would download as
+      // ciphertext. End-to-end keys live in the fragment, which a collection
+      // cannot keep. Both stay as their own links.
+      const urls = batch
+        .filter(
+          (q) => q.status === "done" && q.result && !q.result.encrypted && !isE2ELink(q.result.url)
+        )
+        .map((q) => q.result!.url);
+      if (urls.length < 2) return;
+
+      collectedRef.current.add(batchId);
+      if (epoch !== viewEpoch.current) return;
+
+      setBundlePending(true);
+      try {
+        const res = await fetch(`${API_BASE}/collection`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({ files: urls }),
+        });
+        if (!res.ok) throw new Error(String(res.status));
+        const data = await res.json();
+        if (!data || typeof data.url !== "string" || data.url === "") {
+          throw new Error("no url");
+        }
+        const link: CollectionLink = {
+          url: data.url,
+          deleteUrl: typeof data.delete_url === "string" ? data.delete_url : "",
+          count: Array.isArray(data.files) ? data.files.length : urls.length,
+        };
+        pushHistory({
+          url: link.url,
+          deleteUrl: link.deleteUrl,
+          filename: t("upload.collectionTitle"),
+          size: typeof data.total_size === "number" ? data.total_size : 0,
+          encrypted: false,
+          kind: "collection",
+        });
+        if (epoch !== viewEpoch.current) return;
+        setBundle(link);
+      } catch {
+        if (epoch !== viewEpoch.current) return;
+        collectedRef.current.delete(batchId);
+        setError(t("upload.collectionFailed"));
+      } finally {
+        if (epoch === viewEpoch.current) setBundlePending(false);
+      }
+    },
+    [pushHistory, t]
+  );
+
+  const maybeCollectRef = useRef(maybeCollect);
+  useEffect(() => {
+    maybeCollectRef.current = maybeCollect;
+  }, [maybeCollect]);
+
+  useEffect(() => {
+    if (resultCountRef.current === 0 && results.length > 0) {
+      resultsHeadingRef.current?.focus();
+    }
+    resultCountRef.current = results.length;
+  }, [results.length]);
+
   // Drains the queue one file at a time. Sequential rather than parallel so
   // the per-file speed and ETA readouts mean something on a shared uplink.
   const drainQueue = useCallback(async () => {
@@ -413,6 +546,13 @@ function UploadZoneInner() {
           error: undefined,
         });
 
+        const epoch = viewEpoch.current;
+        // A dismissed panel bumps the epoch and clears the queue. Either one
+        // means this row should not reappear, but a finished upload still
+        // has to be remembered: the server already has the file.
+        const stillThere = () =>
+          viewEpoch.current === epoch && queueRef.current.some((q) => q.id === item.id);
+
         try {
           const opts = optionsRef.current;
 
@@ -423,13 +563,22 @@ function UploadZoneInner() {
 
           if (opts.e2e) {
             setEncrypting(item.id);
-            const key = generateKey();
-            body = await e2eEncrypt(item.file, key, {
-              name: item.file.name,
-              type: item.file.type || "application/octet-stream",
-            });
-            fragmentKey = encodeKey(key);
-            setEncrypting(null);
+            try {
+              const key = generateKey();
+              body = await e2eEncrypt(item.file, key, {
+                name: item.file.name,
+                type: item.file.type || "application/octet-stream",
+              });
+              fragmentKey = encodeKey(key);
+            } finally {
+              setEncrypting(null);
+            }
+            // Cancel during encryption used to keep going and then report
+            // success for a file the user had already removed.
+            if (!stillThere()) {
+              void maybeCollectRef.current(item.batchId);
+              continue;
+            }
           }
 
           const result = await uploadFile(
@@ -440,15 +589,19 @@ function UploadZoneInner() {
               xhrRef.current = xhr;
             },
             body,
-            fragmentKey
+            fragmentKey,
+            () => !stillThere()
           );
 
+          pushHistory(result);
+          if (!stillThere()) continue;
+
           queueRef.current = queueRef.current.map((q) =>
-            q.id === item.id ? { ...q, status: "done" as ItemStatus } : q
+            q.id === item.id ? { ...q, status: "done" as ItemStatus, result } : q
           );
           updateItem(item.id, { status: "done", progress: 100, result });
           setResults((prev) => [...prev, result]);
-          pushHistory(result);
+          void maybeCollectRef.current(item.batchId);
         } catch (err) {
           setEncrypting(null);
           const msg = err instanceof Error ? err.message : "Upload failed";
@@ -456,6 +609,7 @@ function UploadZoneInner() {
           if (msg === "aborted") {
             queueRef.current = queueRef.current.filter((q) => q.id !== item.id);
             setQueue((prev) => prev.filter((q) => q.id !== item.id));
+            void maybeCollectRef.current(item.batchId);
             continue;
           }
 
@@ -466,6 +620,7 @@ function UploadZoneInner() {
             q.id === item.id ? { ...q, status: "error" as ItemStatus } : q
           );
           updateItem(item.id, { status: "error", error: friendly });
+          void maybeCollectRef.current(item.batchId);
         }
       }
     } finally {
@@ -477,8 +632,19 @@ function UploadZoneInner() {
     (files: globalThis.File[]) => {
       if (files.length === 0) return;
 
+      const opts = optionsRef.current;
+      if (invalidPositiveInt(opts.expiryDays, MAX_EXPIRY_DAYS)) {
+        setError(t("upload.expiryInvalid"));
+        return;
+      }
+      if (invalidPositiveInt(opts.maxDownloads)) {
+        setError(t("upload.downloadsInvalid"));
+        return;
+      }
+
       const accepted: QueueItem[] = [];
       let rejected: string | null = null;
+      const batchId = `batch-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
       for (const file of files) {
         // Encryption adds a header and one tag per 64 KiB chunk, so check the
@@ -493,6 +659,7 @@ function UploadZoneInner() {
         }
         accepted.push({
           id: `${file.name}-${file.size}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          batchId,
           file,
           status: "queued",
           progress: 0,
@@ -612,6 +779,8 @@ function UploadZoneInner() {
           return next;
         });
         setResults((prev) => prev.filter((r) => r.url !== entry.url));
+        setBundle((current) => (current?.url === entry.url ? null : current));
+        setConfirmDelete((current) => (current === entry.url ? null : current));
       } catch {
         setError(t("upload.deleteFailed"));
       } finally {
@@ -627,11 +796,14 @@ function UploadZoneInner() {
   }, []);
 
   const reset = useCallback(() => {
+    viewEpoch.current += 1;
     queueRef.current = [];
     setResults([]);
     setQueue([]);
     setError(null);
     setShowQr(null);
+    setBundle(null);
+    setBundlePending(false);
   }, []);
 
   const pending = queue.filter((item) => item.status === "uploading" || item.status === "queued");
@@ -641,7 +813,7 @@ function UploadZoneInner() {
     const parts: string[] = [];
     if (options.expiryDays) parts.push(`${options.expiryDays}d`);
     if (options.maxDownloads) parts.push(`≤${options.maxDownloads}`);
-    if (options.password) parts.push("🔒");
+    if (options.password && !options.e2e) parts.push("🔒");
     if (options.e2e) parts.push("E2E");
     return parts.join(" · ");
   }, [options]);
@@ -697,6 +869,7 @@ function UploadZoneInner() {
             ref={fileInputRef}
             type="file"
             multiple
+            aria-label={t("upload.dropzoneMulti")}
             onChange={handleFileSelect}
             className="hidden"
           />
@@ -790,9 +963,10 @@ function UploadZoneInner() {
                     type={showPassword ? "text" : "password"}
                     autoComplete="new-password"
                     value={options.password}
+                    disabled={options.e2e}
                     placeholder={t("upload.passwordPlaceholder")}
                     onChange={(e) => setOptions((o) => ({ ...o, password: e.target.value }))}
-                    className="w-full rounded-xl border border-border bg-background px-4 py-2.5 font-mono text-[14px] text-primary outline-none focus:border-[#c96442]"
+                    className="w-full rounded-xl border border-border bg-background px-4 py-2.5 font-mono text-[14px] text-primary outline-none focus:border-[#c96442] disabled:opacity-50"
                   />
                   <button
                     type="button"
@@ -807,7 +981,9 @@ function UploadZoneInner() {
                     )}
                   </button>
                 </div>
-                <p className="mt-2 text-[12px] text-muted-dark">{t("upload.passwordHint")}</p>
+                <p className="mt-2 text-[12px] text-muted-dark">
+                  {options.e2e ? t("upload.e2eDisablesPassword") : t("upload.passwordHint")}
+                </p>
               </div>
             </div>
           )}
@@ -912,16 +1088,21 @@ function UploadZoneInner() {
       {results.length > 0 && (
         <div
           className="rounded-3xl border border-border bg-surface p-8 shadow-[0_4px_24px_rgba(0,0,0,0.04)]"
-          style={{ animation: "scale-in 0.25s ease-out" }}
+          role="status"
+          aria-live="polite"
         >
           <div className="mb-6 flex items-center justify-between">
             <div className="flex items-center gap-3">
               <div className="flex h-9 w-9 items-center justify-center rounded-full bg-[#5a8a4a1a] text-[#5a8a4a]">
                 <Check className="h-4 w-4" strokeWidth={2} />
               </div>
-              <span className="font-serif text-[22px] font-medium text-primary">
+              <h2
+                ref={resultsHeadingRef}
+                tabIndex={-1}
+                className="font-serif text-[22px] font-medium text-primary outline-none"
+              >
                 {t("upload.complete")}
-              </span>
+              </h2>
             </div>
             <button
               onClick={reset}
@@ -932,114 +1113,159 @@ function UploadZoneInner() {
             </button>
           </div>
 
+          {bundlePending && (
+            <p className="mb-6 text-[14px] text-muted" role="status">
+              {t("upload.collectionPending")}
+            </p>
+          )}
+
+          {bundle && (
+            <div className="mb-8 space-y-3">
+              <p className="text-[15px] font-medium text-primary">
+                {t("upload.collectionTitle")}
+                <span className="ml-2 font-normal text-muted">
+                  {bundle.count} {t("collection.files")}
+                </span>
+              </p>
+              <CopyRow
+                label={t("upload.shareLink")}
+                value={bundle.url}
+                copyKey={`bundle:${bundle.url}`}
+                copied={copied}
+                onCopy={copyToClipboard}
+                ariaLabel={t("upload.copyLink")}
+              />
+              <a href={bundle.url} className="text-[13px] text-muted underline hover:text-primary">
+                {t("upload.collectionOpen")}
+              </a>
+            </div>
+          )}
+
           <div className="space-y-8">
-            {results.map((result) => (
-              <div key={result.url} className="space-y-4">
-                <div className="flex min-w-0 flex-wrap items-center gap-3 rounded-xl border border-border bg-background px-4 py-3">
-                  <File className="h-4 w-4 shrink-0 text-muted" strokeWidth={1.5} />
-                  <span className="truncate text-[15px] text-primary" title={result.filename}>
-                    {truncateMiddle(result.filename, 48)}
-                  </span>
-                  {result.url.includes("#k=") ? (
-                    <span className="flex items-center gap-1 rounded-full bg-[#5a8a4a1a] px-2 py-0.5 text-[11px] text-[#5a8a4a]">
-                      <ShieldCheck className="h-3 w-3" strokeWidth={1.5} />
-                      {t("upload.e2eBadge")}
+            {results.map((result) => {
+              const e2e = isE2ELink(result.url);
+              const command = downloadCommand({
+                url: result.url,
+                filename: result.filename,
+                encrypted: result.encrypted,
+                password: result.password,
+                e2e,
+              });
+              return (
+                <div key={result.url} className="space-y-4">
+                  <div className="flex min-w-0 flex-wrap items-center gap-3 rounded-xl border border-border bg-background px-4 py-3">
+                    <File className="h-4 w-4 shrink-0 text-muted" strokeWidth={1.5} />
+                    <span className="truncate text-[15px] text-primary" title={result.filename}>
+                      {truncateMiddle(result.filename, 48)}
                     </span>
-                  ) : (
-                    result.encrypted && (
-                      <span className="flex items-center gap-1 rounded-full bg-[#c9644214] px-2 py-0.5 text-[11px] text-[#c96442]">
-                        <Lock className="h-3 w-3" strokeWidth={1.5} />
-                        {t("upload.encryptedBadge")}
+                    {result.url.includes("#k=") ? (
+                      <span className="flex items-center gap-1 rounded-full bg-[#5a8a4a1a] px-2 py-0.5 text-[11px] text-[#5a8a4a]">
+                        <ShieldCheck className="h-3 w-3" strokeWidth={1.5} />
+                        {t("upload.e2eBadge")}
                       </span>
-                    )
-                  )}
-                  <span className="ml-auto shrink-0 text-xs text-muted-dark">
-                    {formatBytes(result.size)}
-                  </span>
-                </div>
-
-                {(result.expiresAt || typeof result.maxDownloads === "number") && (
-                  <div className="flex flex-wrap gap-x-4 gap-y-1 px-1 text-xs text-muted-dark">
-                    {result.expiresAt && (
-                      <span>
-                        {t("upload.expires")}: {formatDate(result.expiresAt)}
-                      </span>
+                    ) : (
+                      result.encrypted && (
+                        <span className="flex items-center gap-1 rounded-full bg-[#c9644214] px-2 py-0.5 text-[11px] text-[#c96442]">
+                          <Lock className="h-3 w-3" strokeWidth={1.5} />
+                          {t("upload.encryptedBadge")}
+                        </span>
+                      )
                     )}
-                    {typeof result.maxDownloads === "number" && (
-                      <span>
-                        {result.maxDownloads} {t("upload.downloadsLeft")}
-                      </span>
-                    )}
+                    <span className="ml-auto shrink-0 text-xs text-muted-dark">
+                      {formatBytes(result.size)}
+                    </span>
                   </div>
-                )}
 
-                <CopyRow
-                  label={t("upload.shareLink")}
-                  value={result.url}
-                  copyKey={`url:${result.url}`}
-                  copied={copied}
-                  onCopy={copyToClipboard}
-                  ariaLabel={t("upload.copyLink")}
-                />
-
-                {result.url.includes("#k=") && (
-                  <p className="flex items-start gap-2 rounded-xl border border-[#5a8a4a33] bg-[#5a8a4a0a] px-4 py-3 text-[13px] text-muted">
-                    <ShieldCheck
-                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#5a8a4a]"
-                      strokeWidth={1.5}
-                    />
-                    <span>{t("upload.e2eKeyWarning")}</span>
-                  </p>
-                )}
-
-                <CopyRow
-                  label={result.encrypted ? t("upload.decryptCmd") : t("upload.downloadCmd")}
-                  value={
-                    result.encrypted
-                      ? `curl -H "X-Decrypt-Password: <password>" ${result.url} -o ${shellQuote(result.filename)}`
-                      : `curl ${result.url} -o ${shellQuote(result.filename)}`
-                  }
-                  copyKey={`curl:${result.url}`}
-                  copied={copied}
-                  onCopy={copyToClipboard}
-                  ariaLabel={result.encrypted ? t("upload.copyDecrypt") : t("upload.copyCurl")}
-                />
-
-                {result.deleteUrl && (
-                  <CopyRow
-                    label={t("upload.deleteCmd")}
-                    value={`curl -X DELETE ${result.deleteUrl}`}
-                    copyKey={`delete:${result.url}`}
-                    copied={copied}
-                    onCopy={copyToClipboard}
-                    ariaLabel={t("upload.copyDelete")}
-                  />
-                )}
-
-                <div>
-                  <button
-                    onClick={() => setShowQr((v) => (v === result.url ? null : result.url))}
-                    className="flex items-center gap-2 rounded-lg px-2 py-1 text-[13px] text-muted transition-colors hover:text-primary"
-                    aria-expanded={showQr === result.url}
-                  >
-                    <QrCode className="h-4 w-4" strokeWidth={1.5} />
-                    {showQr === result.url ? t("upload.qrHide") : t("upload.qrShow")}
-                  </button>
-
-                  {showQr === result.url && (
-                    <div className="mt-3 flex justify-center rounded-xl border border-border bg-white p-4">
-                      <img
-                        src={`${API_BASE}/qr?url=${encodeURIComponent(result.url)}&size=220`}
-                        alt={t("upload.qrAlt")}
-                        width={220}
-                        height={220}
-                        loading="lazy"
-                      />
+                  {(result.expiresAt || typeof result.maxDownloads === "number") && (
+                    <div className="flex flex-wrap gap-x-4 gap-y-1 px-1 text-xs text-muted-dark">
+                      {result.expiresAt && (
+                        <span>
+                          {t("upload.expires")}: {formatDate(result.expiresAt)}
+                        </span>
+                      )}
+                      {typeof result.maxDownloads === "number" && (
+                        <span>
+                          {result.maxDownloads} {t("upload.downloadsLeft")}
+                        </span>
+                      )}
                     </div>
                   )}
+
+                  <CopyRow
+                    label={t("upload.shareLink")}
+                    value={result.url}
+                    copyKey={`url:${result.url}`}
+                    copied={copied}
+                    onCopy={copyToClipboard}
+                    ariaLabel={t("upload.copyLink")}
+                  />
+
+                  {result.url.includes("#k=") && (
+                    <p className="flex items-start gap-2 rounded-xl border border-[#5a8a4a33] bg-[#5a8a4a0a] px-4 py-3 text-[13px] text-muted">
+                      <ShieldCheck
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#5a8a4a]"
+                        strokeWidth={1.5}
+                      />
+                      <span>{t("upload.e2eKeyWarning")}</span>
+                    </p>
+                  )}
+
+                  <CopyRow
+                    label={
+                      e2e
+                        ? t("upload.e2eCmd")
+                        : result.encrypted
+                          ? t("upload.decryptCmd")
+                          : t("upload.downloadCmd")
+                    }
+                    value={command}
+                    copyKey={`curl:${result.url}`}
+                    copied={copied}
+                    onCopy={copyToClipboard}
+                    ariaLabel={
+                      e2e
+                        ? t("upload.copyCurl")
+                        : result.encrypted
+                          ? t("upload.copyDecrypt")
+                          : t("upload.copyCurl")
+                    }
+                  />
+
+                  {result.deleteUrl && (
+                    <CopyRow
+                      label={t("upload.deleteCmd")}
+                      value={`curl -X DELETE ${shellQuote(result.deleteUrl)}`}
+                      copyKey={`delete:${result.url}`}
+                      copied={copied}
+                      onCopy={copyToClipboard}
+                      ariaLabel={t("upload.copyDelete")}
+                    />
+                  )}
+
+                  <div>
+                    <button
+                      onClick={() => setShowQr((v) => (v === result.url ? null : result.url))}
+                      className="flex items-center gap-2 rounded-lg px-2 py-1 text-[13px] text-muted transition-colors hover:text-primary"
+                      aria-expanded={showQr === result.url}
+                    >
+                      <QrCode className="h-4 w-4" strokeWidth={1.5} />
+                      {showQr === result.url ? t("upload.qrHide") : t("upload.qrShow")}
+                    </button>
+
+                    {showQr === result.url && (
+                      <div className="mt-3 flex justify-center rounded-xl border border-border bg-white p-4">
+                        <ShareQr
+                          url={result.url}
+                          alt={t("upload.qrAlt")}
+                          failedLabel={t("upload.qrFailed")}
+                          apiBase={API_BASE}
+                        />
+                      </div>
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           <button onClick={reset} className="btn btn-sand mt-8 w-full">
@@ -1065,7 +1291,10 @@ function UploadZoneInner() {
 
           <ul className="divide-y divide-border">
             {history.map((entry) => (
-              <li key={`${entry.url}-${entry.at}`} className="flex min-w-0 items-center gap-3 py-3">
+              <li
+                key={`${entry.url}-${entry.at}`}
+                className="flex min-w-0 flex-wrap items-center gap-3 py-3"
+              >
                 <File className="h-4 w-4 shrink-0 text-muted" strokeWidth={1.5} />
                 <div className="min-w-0 flex-1">
                   <a
@@ -1095,20 +1324,40 @@ function UploadZoneInner() {
                   )}
                 </button>
 
-                {entry.deleteUrl && (
-                  <button
-                    onClick={() => deleteUpload(entry)}
-                    disabled={deleting === entry.url}
-                    className="shrink-0 rounded-lg border border-border p-2 text-muted transition-colors hover:text-[#b53333] disabled:opacity-50"
-                    aria-label={t("upload.deleteNow")}
-                  >
-                    {deleting === entry.url ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.5} />
-                    ) : (
+                {entry.deleteUrl &&
+                  (confirmDelete === entry.url ? (
+                    <div className="flex flex-wrap items-center gap-2" role="group">
+                      <span className="text-[13px] text-primary">
+                        {entry.kind === "collection"
+                          ? t("upload.deleteConfirmCollection")
+                          : t("upload.deleteConfirmFile")}
+                      </span>
+                      <button
+                        onClick={() => deleteUpload(entry)}
+                        disabled={deleting === entry.url}
+                        className="rounded-lg border border-[#b53333] px-2 py-1 text-[13px] text-[#b53333] disabled:opacity-50"
+                      >
+                        {deleting === entry.url
+                          ? t("upload.deleteNow")
+                          : t("upload.deleteConfirmYes")}
+                      </button>
+                      <button
+                        onClick={() => setConfirmDelete(null)}
+                        disabled={deleting === entry.url}
+                        className="rounded-lg border border-border px-2 py-1 text-[13px] text-muted"
+                      >
+                        {t("upload.deleteConfirmNo")}
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      onClick={() => setConfirmDelete(entry.url)}
+                      className="shrink-0 rounded-lg border border-border p-2 text-muted transition-colors hover:text-[#b53333]"
+                      aria-label={t("upload.deleteNow")}
+                    >
                       <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
-                    )}
-                  </button>
-                )}
+                    </button>
+                  ))}
               </li>
             ))}
           </ul>

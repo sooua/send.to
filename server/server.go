@@ -828,7 +828,7 @@ func (s *Server) Run() {
 					w.Header().Set("Access-Control-Allow-Origin", origin)
 					w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")
 					w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Content-Range, Max-Downloads, Max-Days, Upload-Length, X-Owner-Token, X-Encrypt-Password, X-Decrypt-Password, Authorization")
-					w.Header().Set("Access-Control-Expose-Headers", "X-Url-Delete, Location, Upload-Offset, Upload-Length, Upload-Expires")
+					w.Header().Set("Access-Control-Expose-Headers", "X-Url-Delete, X-Remaining-Downloads, X-Remaining-Days, X-Encrypted, X-Original-Size, Location, Upload-Offset, Upload-Length, Upload-Expires")
 					w.Header().Set("Access-Control-Max-Age", "86400")
 				}
 			}
