@@ -8,6 +8,8 @@
     "preview": "astro preview",
     "astro": "astro",
     "lint": "eslint \"src/**/*.{ts,tsx,astro}\"",
+    "test:unit": "node --experimental-strip-types --test src/lib/share.test.ts",
+    "test:e2e": "npm run build && playwright test",
     "lint:fix": "eslint --fix \"src/**/*.{ts,tsx,astro}\"",
     "format": "prettier --write \"src/**/*.{ts,tsx,astro,json,md}\"",
     "format:check": "prettier --check \"src/**/*.{ts,tsx,astro,json,md}\""
@@ -31,6 +33,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^9.39.4",
+    "@playwright/test": "^1.65.1",
     "astro-eslint-parser": "^1.4.0",
     "eslint": "^9.39.4",
     "eslint-plugin-astro": "^1.7.0",

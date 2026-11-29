@@ -1,0 +1,156 @@
+import { expect, test } from "@playwright/test";
+import fs from "node:fs";
+
+function file(name: string, body: string) {
+  return { name, mimeType: "text/plain", buffer: Buffer.from(body) };
+}
+
+test("upload, reopen, download, then delete survives a reload", async ({ page }) => {
+  const body = "hello send.to\n";
+  await page.goto("/");
+
+  const drop = page.getByRole("button", { name: "Drop files here" });
+  await expect(drop).toBeVisible();
+  const box = await drop.boundingBox();
+  expect(box).not.toBeNull();
+  expect(box!.y).toBeLessThan(320);
+
+  await page.locator('input[type="file"]').setInputFiles(file("notes.txt", body));
+  await expect(page.getByRole("heading", { name: "Upload complete" })).toBeVisible();
+
+  const share = (await page.locator("code", { hasText: "/notes.txt" }).first().innerText()).trim();
+  expect(share).toMatch(/^http:\/\/127\.0\.0\.1:18081\/[A-Za-z0-9]+\/notes\.txt$/);
+
+  await page.reload();
+  await expect(page.getByRole("link", { name: "notes.txt" })).toBeVisible();
+
+  const downloadPromise = page.waitForEvent("download");
+  await page.goto(share);
+  await expect(page.getByRole("heading", { name: "notes.txt" })).toBeVisible();
+  await page.getByRole("link", { name: "Download file" }).click();
+  const download = await downloadPromise;
+  expect(download.suggestedFilename()).toBe("notes.txt");
+  expect(fs.readFileSync(await download.path(), "utf8")).toBe(body);
+
+  await page.goto("/");
+  await page.getByRole("button", { name: "Delete" }).click();
+  await expect(page.getByText("Delete this file from the server?")).toBeVisible();
+  await page.getByRole("button", { name: "Delete", exact: true }).click();
+  await expect(page.getByRole("link", { name: "notes.txt" })).toHaveCount(0);
+
+  await page.reload();
+  await expect(page.getByRole("link", { name: "notes.txt" })).toHaveCount(0);
+  await page.goto(share);
+  await expect(page.getByText("This file is no longer available")).toBeVisible();
+  await expect(page.getByRole("link", { name: "Back to home" })).toBeVisible();
+});
+
+test("a wrong password is kept and does not consume the only download", async ({ page }) => {
+  const body = "secret notes";
+  await page.goto("/");
+  await page.getByRole("button", { name: "Options" }).click();
+  await page.getByLabel("Expire after (days)").fill("");
+  await page.getByLabel("Download limit").fill("1");
+  await page.getByLabel("Encrypt with password").fill("s3cret");
+  await page.locator('input[type="file"]').setInputFiles(file("secret.txt", body));
+
+  await expect(page.getByRole("heading", { name: "Upload complete" })).toBeVisible();
+  await expect(page.locator("code", { hasText: "X-Decrypt-Password: s3cret" })).toBeVisible();
+  const share = (await page.locator("code", { hasText: "/secret.txt" }).first().innerText()).trim();
+
+  await page.goto(share);
+  await expect(page.getByText("Password protected")).toBeVisible();
+  await page.getByRole("button", { name: "Decrypt and download" }).click();
+  await expect(page.getByRole("alert")).toHaveText("Enter the password.");
+
+  const password = page.getByRole("textbox", { name: "Password" });
+  await password.fill("nope");
+  await page.getByRole("button", { name: "Decrypt and download" }).click();
+  await expect(page.getByRole("alert")).toHaveText(
+    "Could not decrypt. Check the password and try again."
+  );
+  await expect(password).toHaveValue("nope");
+
+  await password.fill("s3cret");
+  const downloadPromise = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Decrypt and download" }).click();
+  const download = await downloadPromise;
+  expect(fs.readFileSync(await download.path(), "utf8")).toBe(body);
+
+  await page.reload();
+  await expect(page.getByText("This file is no longer available")).toBeVisible();
+});
+
+test("end-to-end upload keeps the key in the link, the command, and the qr code", async ({
+  page,
+}) => {
+  const body = "only the link can read this";
+  await page.goto("/");
+  await page.getByRole("button", { name: "Options" }).click();
+  await page.getByLabel("Encrypt with password").fill("should-not-be-sent");
+  await page.getByRole("checkbox", { name: /End-to-end encrypt/ }).check();
+  await expect(page.getByLabel("Encrypt with password")).toBeDisabled();
+
+  await page.locator('input[type="file"]').setInputFiles(file("sealed.txt", body));
+  await expect(page.getByRole("heading", { name: "Upload complete" })).toBeVisible();
+
+  const share = (await page.locator("code", { hasText: "#k=" }).first().innerText()).trim();
+  expect(share).toContain("#k=");
+  const command = page.locator("code", { hasText: "send get" });
+  await expect(command).toContainText(share);
+  await expect(command).not.toContainText("X-Decrypt-Password");
+
+  await page.getByRole("button", { name: "Show QR code" }).click();
+  const qr = page.getByRole("img", { name: "QR code for the share link" });
+  await expect(qr).toBeVisible();
+  expect(await qr.getAttribute("src")).toContain("%23k%3D");
+
+  const downloadPromise = page.waitForEvent("download");
+  await page.goto(share);
+  await page.getByRole("button", { name: "Decrypt and download" }).click();
+  const download = await downloadPromise;
+  expect(fs.readFileSync(await download.path(), "utf8")).toBe(body);
+
+  await page.goto("about:blank");
+  await page.goto(`${share.split("#")[0]}#k=`);
+  await expect(page.getByText("This link is missing its key")).toBeVisible();
+});
+
+test("several files share one link that still lists each file", async ({ page }) => {
+  await page.goto("/");
+  await page
+    .locator('input[type="file"]')
+    .setInputFiles([file("alpha.txt", "alpha"), file("beta.txt", "beta")]);
+
+  const bundleCode = page.locator("code", { hasText: "/c/" });
+  await expect(bundleCode).toBeVisible();
+  const bundle = (await bundleCode.innerText()).trim();
+  expect(bundle).toMatch(/\/c\/[A-Za-z0-9]+$/);
+
+  await page.goto(bundle);
+  await expect(page.getByRole("link", { name: /alpha\.txt/ })).toBeVisible();
+  await expect(page.getByRole("link", { name: /beta\.txt/ })).toBeVisible();
+  await expect(page.getByRole("link", { name: "Download all as a zip" })).toBeVisible();
+});
+
+test("the upload is reachable from a phone width and from the keyboard", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/");
+  const drop = page.getByRole("button", { name: "Drop files here" });
+  await expect(drop).toBeVisible();
+  const box = await drop.boundingBox();
+  expect(box!.y).toBeLessThan(500);
+  expect(box!.width).toBeLessThanOrEqual(390);
+
+  await page.getByRole("button", { name: "Options" }).focus();
+  await page.keyboard.press("Enter");
+  const expiry = page.getByLabel("Expire after (days)");
+  await expect(expiry).toBeVisible();
+  await expiry.focus();
+  await page.keyboard.type("0");
+  await page.locator('input[type="file"]').setInputFiles(file("nope.txt", "x"));
+  await expect(page.getByRole("alert")).toHaveText(
+    "Expiry must be a whole number of days, from 1 to 36500."
+  );
+  await expect(page.getByRole("heading", { name: "Upload complete" })).toHaveCount(0);
+});

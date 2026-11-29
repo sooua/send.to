@@ -9,6 +9,7 @@ const navLinks = [
 ];
 
 const currentPath = Astro.url.pathname;
+const uploadHref = currentPath === "/" ? "#upload" : "/#upload";
 ---
 
 <header class="sticky top-0 z-50 border-b border-border bg-background/95 backdrop-blur-sm">
@@ -57,13 +58,21 @@ const currentPath = Astro.url.pathname;
         </svg>
         GitHub
       </a>
-      <a href="#upload" class="btn btn-primary btn-sm"> Get started → </a>
+      <a href={uploadHref} class="btn btn-primary btn-sm">
+        <span data-i18n="nav.upload">Upload</span>
+      </a>
     </div>
 
     <!-- Mobile -->
     <div class="flex items-center gap-3 md:hidden">
       <LanguageSwitcher client:load />
-      <button id="mobile-menu-btn" class="text-primary" aria-label="Toggle menu">
+      <button
+        id="mobile-menu-btn"
+        class="text-primary"
+        aria-label="Toggle menu"
+        aria-expanded="false"
+        aria-controls="mobile-menu"
+      >
         <svg
           id="menu-icon"
           class="h-5 w-5"
@@ -107,7 +116,9 @@ const currentPath = Astro.url.pathname;
           </a>
         ))
       }
-      <a href="#upload" class="btn btn-primary btn-sm mt-3 w-full">Get started →</a>
+      <a href={uploadHref} class="btn btn-primary btn-sm mt-3 w-full">
+        <span data-i18n="nav.upload">Upload</span>
+      </a>
     </div>
   </div>
 </header>
@@ -123,9 +134,10 @@ const currentPath = Astro.url.pathname;
     btn.dataset.menuInit = "true";
 
     btn.addEventListener("click", () => {
-      menu.classList.toggle("is-open");
+      const open = menu.classList.toggle("is-open");
       menuIcon.classList.toggle("hidden");
       closeIcon.classList.toggle("hidden");
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
     });
   }
 

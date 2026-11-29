@@ -20,8 +20,8 @@ const { title = "terminal", titleKey, code } = Astro.props;
       </span>
     </div>
     <button
-      class="copy-btn flex items-center gap-1.5 rounded-md px-2 py-1 text-[12px] text-[#b0aea5] opacity-0 transition-all hover:bg-white/10 hover:text-white group-hover:opacity-100"
-      data-i18n="code.copy"
+      type="button"
+      class="copy-btn flex items-center gap-1.5 rounded-md px-2 py-1 text-[12px] text-[#b0aea5] hover:bg-white/10 hover:text-white"
     >
       <svg
         class="copy-icon h-3.5 w-3.5"
@@ -42,7 +42,7 @@ const { title = "terminal", titleKey, code } = Astro.props;
       >
         <polyline points="20 6 9 17 4 12"></polyline>
       </svg>
-      <span class="copy-label">Copy</span>
+      <span class="copy-label" data-i18n="code.copy">Copy</span>
     </button>
   </div>
   <div class="overflow-x-auto p-5">
