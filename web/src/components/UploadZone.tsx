@@ -394,6 +394,9 @@ function UploadZoneInner() {
   const xhrRef = useRef<XMLHttpRequest | null>(null);
   const runningRef = useRef(false);
   const collectedRef = useRef(new Set<string>());
+  // Bumped when the result panel is dismissed. A collection request that
+  // started earlier must not paint its link onto the next upload.
+  const viewEpoch = useRef(0);
   const resultsHeadingRef = useRef<HTMLHeadingElement>(null);
   const resultCountRef = useRef(0);
   // The drain loop needs the live queue, so every mutation site updates this
@@ -451,15 +454,24 @@ function UploadZoneInner() {
     async (batchId: string) => {
       if (collectedRef.current.has(batchId)) return;
 
+      const epoch = viewEpoch.current;
       const batch = queueRef.current.filter((q) => q.batchId === batchId);
       if (batch.some((q) => q.status === "queued" || q.status === "uploading")) return;
 
+      // Password files are stored as OpenPGP armor. The zip route does not
+      // send X-Decrypt-Password, so a bundle of them would download as
+      // ciphertext. End-to-end keys live in the fragment, which a collection
+      // cannot keep. Both stay as their own links.
       const urls = batch
-        .filter((q) => q.status === "done" && q.result && !isE2ELink(q.result.url))
+        .filter(
+          (q) => q.status === "done" && q.result && !q.result.encrypted && !isE2ELink(q.result.url)
+        )
         .map((q) => q.result!.url);
       if (urls.length < 2) return;
 
       collectedRef.current.add(batchId);
+      if (epoch !== viewEpoch.current) return;
+
       setBundlePending(true);
       try {
         const res = await fetch(`${API_BASE}/collection`, {
@@ -477,7 +489,6 @@ function UploadZoneInner() {
           deleteUrl: typeof data.delete_url === "string" ? data.delete_url : "",
           count: Array.isArray(data.files) ? data.files.length : urls.length,
         };
-        setBundle(link);
         pushHistory({
           url: link.url,
           deleteUrl: link.deleteUrl,
@@ -486,11 +497,14 @@ function UploadZoneInner() {
           encrypted: false,
           kind: "collection",
         });
+        if (epoch !== viewEpoch.current) return;
+        setBundle(link);
       } catch {
+        if (epoch !== viewEpoch.current) return;
         collectedRef.current.delete(batchId);
         setError(t("upload.collectionFailed"));
       } finally {
-        setBundlePending(false);
+        if (epoch === viewEpoch.current) setBundlePending(false);
       }
     },
     [pushHistory, t]
@@ -532,7 +546,12 @@ function UploadZoneInner() {
           error: undefined,
         });
 
-        const stillThere = () => queueRef.current.some((q) => q.id === item.id);
+        const epoch = viewEpoch.current;
+        // A dismissed panel bumps the epoch and clears the queue. Either one
+        // means this row should not reappear, but a finished upload still
+        // has to be remembered: the server already has the file.
+        const stillThere = () =>
+          viewEpoch.current === epoch && queueRef.current.some((q) => q.id === item.id);
 
         try {
           const opts = optionsRef.current;
@@ -574,6 +593,7 @@ function UploadZoneInner() {
             () => !stillThere()
           );
 
+          pushHistory(result);
           if (!stillThere()) continue;
 
           queueRef.current = queueRef.current.map((q) =>
@@ -581,7 +601,6 @@ function UploadZoneInner() {
           );
           updateItem(item.id, { status: "done", progress: 100, result });
           setResults((prev) => [...prev, result]);
-          pushHistory(result);
           void maybeCollectRef.current(item.batchId);
         } catch (err) {
           setEncrypting(null);
@@ -777,6 +796,7 @@ function UploadZoneInner() {
   }, []);
 
   const reset = useCallback(() => {
+    viewEpoch.current += 1;
     queueRef.current = [];
     setResults([]);
     setQueue([]);

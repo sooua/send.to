@@ -155,6 +155,76 @@ test("several files share one link that still lists each file", async ({ page })
   await expect(page.getByRole("link", { name: "Download all as a zip" })).toBeVisible();
 });
 
+test("password-protected files are not bundled into an unreadable zip", async ({ page }) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Options" }).click();
+  await page.getByLabel("Encrypt with password").fill("s3cret");
+  await page
+    .locator('input[type="file"]')
+    .setInputFiles([file("alpha.txt", "alpha"), file("beta.txt", "beta")]);
+
+  await expect(page.getByRole("heading", { name: "Upload complete" })).toBeVisible();
+  await expect(page.getByText("One link for these files")).toHaveCount(0);
+  await expect(page.locator("code", { hasText: "X-Decrypt-Password: s3cret" })).toHaveCount(2);
+  await expect(page.locator("code", { hasText: "/alpha.txt" }).first()).toBeVisible();
+  await expect(page.locator("code", { hasText: "/beta.txt" }).first()).toBeVisible();
+});
+
+test("closing the panel keeps a finished upload and drops a late bundle", async ({ page }) => {
+  let puts = 0;
+  let releaseSecond: () => void = () => {};
+  const secondHeld = new Promise<void>((resolve) => {
+    releaseSecond = resolve;
+  });
+  await page.route("**/*", async (route) => {
+    if (route.request().method() !== "PUT") {
+      await route.continue();
+      return;
+    }
+    puts += 1;
+    if (puts > 1) await secondHeld;
+    await route.continue();
+  });
+
+  await page.goto("/");
+  await page
+    .locator('input[type="file"]')
+    .setInputFiles([file("alpha.txt", "alpha"), file("beta.txt", "beta")]);
+  await expect(page.getByRole("heading", { name: "Upload complete" })).toBeVisible();
+  await page.getByRole("button", { name: "Upload another file" }).click();
+  await expect(page.getByRole("heading", { name: "Upload complete" })).toHaveCount(0);
+
+  releaseSecond();
+  await expect(page.getByRole("link", { name: "beta.txt" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Upload complete" })).toHaveCount(0);
+
+  let releaseBundle: () => void = () => {};
+  const bundleHeld = new Promise<void>((resolve) => {
+    releaseBundle = resolve;
+  });
+  await page.unroute("**/*");
+  await page.route("**/collection", async (route) => {
+    if (route.request().method() !== "POST") {
+      await route.continue();
+      return;
+    }
+    await bundleHeld;
+    await route.continue();
+  });
+
+  await page
+    .locator('input[type="file"]')
+    .setInputFiles([file("one.txt", "one"), file("two.txt", "two")]);
+  await expect(page.getByText("Making one link…")).toBeVisible();
+  await page.getByRole("button", { name: "Upload another file" }).click();
+  releaseBundle();
+  await expect(page.getByRole("link", { name: "One link for these files" })).toBeVisible();
+
+  await page.locator('input[type="file"]').setInputFiles(file("gamma.txt", "gamma"));
+  await expect(page.getByRole("heading", { name: "Upload complete" })).toBeVisible();
+  await expect(page.getByRole("status").getByText("One link for these files")).toHaveCount(0);
+});
+
 test("the upload is reachable from a phone width and from the keyboard", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/");
