@@ -11,6 +11,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -855,5 +856,40 @@ func TestCheckMetadataJSON(t *testing.T) {
 	}
 	if result.DeletionToken != "deltoken" {
 		t.Errorf("DeletionToken = %q, want \"deltoken\"", result.DeletionToken)
+	}
+}
+
+func TestQRRejectsFragment(t *testing.T) {
+	srvr, tmpDir := newTestServer(t)
+	defer os.RemoveAll(tmpDir)
+
+	plain := "http://example.com/tok/file.txt"
+	req := httptest.NewRequest(http.MethodGet, "/qr?url="+url.QueryEscape(plain)+"&size=64", nil)
+	req.Host = "example.com"
+	w := httptest.NewRecorder()
+	srvr.qrHandler(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("plain status = %d, body %s", w.Code, w.Body.String())
+	}
+	if ct := w.Header().Get("Content-Type"); ct != "image/png" {
+		t.Fatalf("Content-Type = %q, want image/png", ct)
+	}
+
+	leaked := plain + "#k=supersecret"
+	req = httptest.NewRequest(http.MethodGet, "/qr?url="+url.QueryEscape(leaked)+"&size=64", nil)
+	req.Host = "example.com"
+	w = httptest.NewRecorder()
+	srvr.qrHandler(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("fragment status = %d, want 400", w.Code)
+	}
+	if strings.Contains(w.Header().Get("Content-Type"), "image/png") {
+		t.Fatal("fragment request rendered a PNG")
+	}
+	if cc := w.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", cc)
+	}
+	if bytes.Contains(w.Body.Bytes(), []byte("supersecret")) {
+		t.Fatal("error body echoed the fragment key")
 	}
 }

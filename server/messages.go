@@ -45,6 +45,7 @@ const (
 	msgDeleteFailed     msgID = "delete_failed"
 	msgQRMissingURL     msgID = "qr_missing_url"
 	msgQRForeignURL     msgID = "qr_foreign_url"
+	msgQRFragment       msgID = "qr_fragment"
 	msgQRRenderFailed   msgID = "qr_render_failed"
 	msgOwnerTokenShort  msgID = "owner_token_short"
 	msgOwnerListFailed  msgID = "owner_list_failed"
@@ -189,6 +190,11 @@ var messages = map[msgID]map[string]string{
 		"en": "url must point at this server",
 		"zh": "url 必须指向本服务器",
 		"ja": "url はこのサーバーを指している必要があります",
+	},
+	msgQRFragment: {
+		"en": "url must not include a fragment",
+		"zh": "url 不能包含 fragment",
+		"ja": "url にフラグメントを含めることはできません",
 	},
 	msgQRRenderFailed: {
 		"en": "could not render QR code",

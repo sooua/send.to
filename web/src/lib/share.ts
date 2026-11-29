@@ -55,3 +55,14 @@ export function downloadCommand(input: ShareCommandInput): string {
 export function fileDownloadPath(token: string, filename: string): string {
   return `/get/${encodeURIComponent(token)}/${encodeURIComponent(filename)}`;
 }
+
+/**
+ * URL of the server-rendered QR image.
+ * Returns null when the link has a fragment. The fragment is the decryption
+ * key, and putting it in a query string sends it to the server, its logs,
+ * and any cache of `/qr`. Those codes are drawn in the browser instead.
+ */
+export function qrImageURL(apiBase: string, url: string, size: number): string | null {
+  if (url.includes("#")) return null;
+  return `${apiBase}/qr?url=${encodeURIComponent(url)}&size=${size}`;
+}

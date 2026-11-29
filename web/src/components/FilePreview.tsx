@@ -21,6 +21,7 @@ import {
 import { translations, defaultLang, type Lang } from "../i18n/translations";
 import { decrypt, keyFromFragment, DecryptError } from "../lib/e2e";
 import { downloadCommand, fileDownloadPath } from "../lib/share";
+import ShareQr from "./ShareQr";
 
 interface FileInfo {
   token: string;
@@ -556,13 +557,7 @@ export default function FilePreview() {
 
           {showQr && (
             <div className="mt-3 flex justify-center rounded-xl border border-border bg-white p-4">
-              <img
-                src={`/qr?url=${encodeURIComponent(shareURL)}&size=220`}
-                alt={t("upload.qrAlt")}
-                width={220}
-                height={220}
-                loading="lazy"
-              />
+              <ShareQr url={shareURL} alt={t("upload.qrAlt")} failedLabel={t("upload.qrFailed")} />
             </div>
           )}
         </div>

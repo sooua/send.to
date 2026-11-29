@@ -1,8 +1,24 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import fs from "node:fs";
+import jsQR from "jsqr";
+import { PNG } from "pngjs";
 
 function file(name: string, body: string) {
   return { name, mimeType: "text/plain", buffer: Buffer.from(body) };
+}
+
+function decodeQr(dataUrl: string): string | null {
+  const base64 = dataUrl.split(",")[1];
+  if (!base64) return null;
+  const png = PNG.sync.read(Buffer.from(base64, "base64"));
+  const pixels = new Uint8ClampedArray(png.data.buffer, png.data.byteOffset, png.data.length);
+  return jsQR(pixels, png.width, png.height)?.data ?? null;
+}
+
+async function expectLocalQr(page: Page, payload: string) {
+  const qr = page.getByRole("img", { name: "QR code for the share link" });
+  await expect(qr).toHaveAttribute("src", /^data:image\/png/);
+  expect(decodeQr((await qr.getAttribute("src")) ?? "")).toBe(payload);
 }
 
 test("upload, reopen, download, then delete survives a reload", async ({ page }) => {
@@ -85,6 +101,11 @@ test("end-to-end upload keeps the key in the link, the command, and the qr code"
   page,
 }) => {
   const body = "only the link can read this";
+  const qrRequests: string[] = [];
+  page.on("request", (req) => {
+    if (new URL(req.url()).pathname === "/qr") qrRequests.push(req.url());
+  });
+
   await page.goto("/");
   await page.getByRole("button", { name: "Options" }).click();
   await page.getByLabel("Encrypt with password").fill("should-not-be-sent");
@@ -101,12 +122,13 @@ test("end-to-end upload keeps the key in the link, the command, and the qr code"
   await expect(command).not.toContainText("X-Decrypt-Password");
 
   await page.getByRole("button", { name: "Show QR code" }).click();
-  const qr = page.getByRole("img", { name: "QR code for the share link" });
-  await expect(qr).toBeVisible();
-  expect(await qr.getAttribute("src")).toContain("%23k%3D");
+  await expectLocalQr(page, share);
 
   const downloadPromise = page.waitForEvent("download");
   await page.goto(share);
+  await page.getByRole("button", { name: "Show QR code" }).click();
+  await expectLocalQr(page, share);
+  expect(qrRequests).toEqual([]);
   await page.getByRole("button", { name: "Decrypt and download" }).click();
   const download = await downloadPromise;
   expect(fs.readFileSync(await download.path(), "utf8")).toBe(body);

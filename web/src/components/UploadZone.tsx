@@ -27,6 +27,7 @@ import {
 import { translations, defaultLang, type Lang } from "../i18n/translations";
 import { encrypt as e2eEncrypt, generateKey, encodeKey, encryptedSize } from "../lib/e2e";
 import { downloadCommand, isE2ELink, shellQuote } from "../lib/share";
+import ShareQr from "./ShareQr";
 
 const API_BASE = (import.meta as any).env?.PUBLIC_API_URL || "";
 const MAX_UPLOAD_BYTES = Number((import.meta as any).env?.PUBLIC_MAX_UPLOAD_BYTES) || 0;
@@ -1233,12 +1234,11 @@ function UploadZoneInner() {
 
                     {showQr === result.url && (
                       <div className="mt-3 flex justify-center rounded-xl border border-border bg-white p-4">
-                        <img
-                          src={`${API_BASE}/qr?url=${encodeURIComponent(result.url)}&size=220`}
+                        <ShareQr
+                          url={result.url}
                           alt={t("upload.qrAlt")}
-                          width={220}
-                          height={220}
-                          loading="lazy"
+                          failedLabel={t("upload.qrFailed")}
+                          apiBase={API_BASE}
                         />
                       </div>
                     )}
