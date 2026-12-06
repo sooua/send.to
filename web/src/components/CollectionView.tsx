@@ -13,6 +13,7 @@ import {
   Lock,
 } from "lucide-react";
 import { translations, defaultLang, type Lang } from "../i18n/translations";
+import { fileDownloadURL } from "../lib/share";
 
 interface CollectionFile {
   url: string;
@@ -81,6 +82,7 @@ export default function CollectionView() {
   const [collection, setCollection] = useState<Collection | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [copyError, setCopyError] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -106,9 +108,12 @@ export default function CollectionView() {
 
   const copy = useCallback(async (value: string) => {
     if (await copyText(value)) {
+      setCopyError(false);
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
+      return;
     }
+    setCopyError(true);
   }, []);
 
   if (error) {
@@ -116,7 +121,10 @@ export default function CollectionView() {
       <div className="rounded-2xl border border-border bg-surface p-8 text-center">
         <AlertCircle className="mx-auto mb-4 h-8 w-8 text-muted" strokeWidth={1.5} />
         <p className="mb-1 text-[17px] text-primary">{error}</p>
-        <p className="text-[13px] text-muted">{t("collection.unavailableHint")}</p>
+        <p className="mb-6 text-[13px] text-muted">{t("collection.unavailableHint")}</p>
+        <a href="/" className="btn btn-primary">
+          {t("error.backHome")}
+        </a>
       </div>
     );
   }
@@ -155,8 +163,11 @@ export default function CollectionView() {
         {collection.files.map((file) => (
           <li key={file.url}>
             <a
-              href={file.url}
-              download={file.filename}
+              href={file.encrypted ? file.url : fileDownloadURL(file.url)}
+              download={file.encrypted ? undefined : file.filename}
+              aria-label={
+                file.encrypted ? `${file.filename}, ${t("preview.encrypted")}` : undefined
+              }
               className="flex items-center gap-3 px-4 py-3 transition-colors hover:bg-surface-light"
             >
               {file.encrypted ? (
@@ -197,6 +208,11 @@ export default function CollectionView() {
           )}
         </button>
       </div>
+      {copyError && (
+        <p className="mt-2 text-[13px] text-[#b53333]" role="alert">
+          {t("upload.copyFailed")}
+        </p>
+      )}
     </div>
   );
 }

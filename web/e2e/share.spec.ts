@@ -150,9 +150,27 @@ test("several files share one link that still lists each file", async ({ page })
   expect(bundle).toMatch(/\/c\/[A-Za-z0-9]+$/);
 
   await page.goto(bundle);
-  await expect(page.getByRole("link", { name: /alpha\.txt/ })).toBeVisible();
+  const alpha = page.getByRole("link", { name: /alpha\.txt/ });
+  await expect(alpha).toBeVisible();
+  await expect(alpha).toHaveAttribute("href", /\/get\//);
   await expect(page.getByRole("link", { name: /beta\.txt/ })).toBeVisible();
-  await expect(page.getByRole("link", { name: "Download all as a zip" })).toBeVisible();
+
+  const downloadPromise = page.waitForEvent("download");
+  await alpha.click();
+  const download = await downloadPromise;
+  expect(fs.readFileSync(await download.path(), "utf8")).toBe("alpha");
+
+  const zip = page.getByRole("link", { name: "Download all as a zip" });
+  const zipRes = await page.request.get((await zip.getAttribute("href")) ?? "");
+  expect(zipRes.ok()).toBeTruthy();
+  expect((await zipRes.body()).subarray(0, 2).toString()).toBe("PK");
+});
+
+test("a dead collection link explains itself and offers a way home", async ({ page }) => {
+  await page.goto("/c/missingcollection");
+  await expect(page.getByText("This collection is no longer available")).toBeVisible();
+  await page.getByRole("link", { name: "Back to home" }).click();
+  await expect(page.getByRole("button", { name: "Drop files here" })).toBeVisible();
 });
 
 test("password-protected files are not bundled into an unreadable zip", async ({ page }) => {

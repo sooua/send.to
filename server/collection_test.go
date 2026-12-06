@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -305,5 +306,57 @@ func TestParseCollectionRef(t *testing.T) {
 		if ok != tc.ok || token != tc.token || filename != tc.filename {
 			t.Errorf("%q = (%q, %q, %v), want (%q, %q, %v)", tc.in, token, filename, ok, tc.token, tc.filename, tc.ok)
 		}
+	}
+}
+
+func TestMissingCollectionServesPage(t *testing.T) {
+	srvr, tmpDir := newTestServer(t)
+	defer os.RemoveAll(tmpDir)
+
+	pageDir := t.TempDir()
+	dir := filepath.Join(pageDir, "collection")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const marker = "collection-shell"
+	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte("<!doctype html>"+marker), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srvr.webPath = pageDir
+
+	htmlReq := httptest.NewRequest(http.MethodGet, "/c/missing", nil)
+	htmlReq.Header.Set("Accept", "text/html")
+	htmlReq = mux.SetURLVars(htmlReq, map[string]string{"token": "missing"})
+	htmlRec := httptest.NewRecorder()
+	srvr.collectionHandler(htmlRec, htmlReq)
+	if htmlRec.Code != http.StatusNotFound {
+		t.Fatalf("html status = %d, want 404", htmlRec.Code)
+	}
+	if !strings.Contains(htmlRec.Body.String(), marker) {
+		t.Fatalf("body = %q, want the collection page", htmlRec.Body.String())
+	}
+	if cc := htmlRec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", cc)
+	}
+
+	jsonReq := httptest.NewRequest(http.MethodGet, "/c/missing", nil)
+	jsonReq.Header.Set("Accept", "application/json")
+	jsonReq = mux.SetURLVars(jsonReq, map[string]string{"token": "missing"})
+	jsonRec := httptest.NewRecorder()
+	srvr.collectionHandler(jsonRec, jsonReq)
+	if jsonRec.Code != http.StatusNotFound {
+		t.Fatalf("json status = %d, want 404", jsonRec.Code)
+	}
+	if strings.Contains(jsonRec.Body.String(), marker) {
+		t.Fatal("a JSON client received the HTML shell")
+	}
+
+	zipReq := httptest.NewRequest(http.MethodGet, "/c/missing.zip", nil)
+	zipReq.Header.Set("Accept", "text/html")
+	zipReq = mux.SetURLVars(zipReq, map[string]string{"token": "missing", "format": "zip"})
+	zipRec := httptest.NewRecorder()
+	srvr.collectionArchiveHandler(zipRec, zipReq)
+	if strings.Contains(zipRec.Body.String(), marker) {
+		t.Fatal("the archive route served the collection page")
 	}
 }

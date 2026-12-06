@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { downloadCommand, fileDownloadPath, isE2ELink, qrImageURL } from "./share.ts";
+import {
+  downloadCommand,
+  fileDownloadPath,
+  fileDownloadURL,
+  isE2ELink,
+  qrImageURL,
+} from "./share.ts";
 
 test("plain files quote the url and the filename", () => {
   const cmd = downloadCommand({
@@ -50,6 +56,18 @@ test("end-to-end links are not a curl decrypt header", () => {
 
 test("download path bypasses the html preview", () => {
   assert.equal(fileDownloadPath("tok", "my file.txt"), "/get/tok/my%20file.txt");
+});
+
+test("a collection file link downloads the bytes, not the preview", () => {
+  assert.equal(
+    fileDownloadURL("https://send.to/abc/my%20file.txt"),
+    "https://send.to/get/abc/my%20file.txt"
+  );
+  assert.equal(fileDownloadURL("https://send.to/get/abc/a.txt"), "https://send.to/get/abc/a.txt");
+  assert.equal(
+    fileDownloadURL("https://send.to/proxy/abc/a.txt#k=secret"),
+    "https://send.to/proxy/get/abc/a.txt"
+  );
 });
 
 test("a fragment key is never placed on the QR request", () => {

@@ -56,6 +56,44 @@ export function fileDownloadPath(token: string, filename: string): string {
   return `/get/${encodeURIComponent(token)}/${encodeURIComponent(filename)}`;
 }
 
+const downloadActions = new Set(["get", "download", "inline"]);
+
+/**
+ * Absolute share URLs open the HTML preview. A click from another page, such
+ * as a collection, sends a different Referer, so the browser would save that
+ * preview. This points at /get, which always returns the stored bytes.
+ */
+export function fileDownloadURL(shareURL: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(shareURL);
+  } catch {
+    return shareURL;
+  }
+
+  const parts = parsed.pathname.split("/").filter((part) => part.length > 0);
+  if (parts.length < 2) return shareURL;
+
+  const prefix = parts.slice(0, -2);
+  if (prefix.length > 0 && downloadActions.has(prefix[prefix.length - 1])) {
+    return shareURL;
+  }
+
+  let token: string;
+  let filename: string;
+  try {
+    token = decodeURIComponent(parts[parts.length - 2]);
+    filename = decodeURIComponent(parts[parts.length - 1]);
+  } catch {
+    return shareURL;
+  }
+
+  parsed.pathname =
+    "/" + [...prefix, "get", token, filename].map((part) => encodeURIComponent(part)).join("/");
+  parsed.hash = "";
+  return parsed.toString();
+}
+
 /**
  * URL of the server-rendered QR image.
  * Returns null when the link has a fragment. The fragment is the decryption
