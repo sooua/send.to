@@ -71,7 +71,8 @@ test("a wrong password is kept and does not consume the only download", async ({
   await page.locator('input[type="file"]').setInputFiles(file("secret.txt", body));
 
   await expect(page.getByRole("heading", { name: "Upload complete" })).toBeVisible();
-  await expect(page.locator("code", { hasText: "X-Decrypt-Password: s3cret" })).toBeVisible();
+  await expect(page.locator("code", { hasText: "X-Decrypt-Password: <password>" })).toBeVisible();
+  await expect(page.locator("code", { hasText: "s3cret" })).toHaveCount(0);
   const share = (await page.locator("code", { hasText: "/secret.txt" }).first().innerText()).trim();
 
   await page.goto(share);
@@ -183,7 +184,8 @@ test("password-protected files are not bundled into an unreadable zip", async ({
 
   await expect(page.getByRole("heading", { name: "Upload complete" })).toBeVisible();
   await expect(page.getByText("One link for these files")).toHaveCount(0);
-  await expect(page.locator("code", { hasText: "X-Decrypt-Password: s3cret" })).toHaveCount(2);
+  await expect(page.locator("code", { hasText: "X-Decrypt-Password: <password>" })).toHaveCount(2);
+  await expect(page.locator("code", { hasText: "s3cret" })).toHaveCount(0);
   await expect(page.locator("code", { hasText: "/alpha.txt" }).first()).toBeVisible();
   await expect(page.locator("code", { hasText: "/beta.txt" }).first()).toBeVisible();
 });

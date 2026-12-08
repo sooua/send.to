@@ -44,8 +44,6 @@ interface UploadResult {
   encrypted: boolean;
   expiresAt?: string;
   maxDownloads?: number;
-  /** Present only on the live result. saveHistory strips it before localStorage. */
-  password?: string;
   /** A collection is one link for several files. Deleting it leaves the files. */
   kind?: "file" | "collection";
 }
@@ -171,11 +169,7 @@ function loadHistory(): HistoryEntry[] {
 
 function saveHistory(entries: HistoryEntry[]) {
   try {
-    const stored = entries.slice(0, HISTORY_LIMIT).map((entry) => {
-      const { password: _password, ...rest } = entry;
-      return rest;
-    });
-    localStorage.setItem(HISTORY_KEY, JSON.stringify(stored));
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(entries.slice(0, HISTORY_LIMIT)));
   } catch {
     // Quota or private-mode failures are not worth interrupting an upload for.
   }
@@ -267,7 +261,7 @@ function uploadFile(
 
       // The server answers JSON when asked; fall back to the historical
       // plain-text URL + X-Url-Delete header so an older backend still works.
-      const finish = (result: UploadResult) => resolve(withPassword(result, options, fragmentKey));
+      const finish = (result: UploadResult) => resolve(result);
 
       try {
         const parsed = JSON.parse(xhr.responseText);
@@ -320,15 +314,6 @@ function uploadFile(
 
     xhr.send(body ?? file);
   });
-}
-
-function withPassword(
-  result: UploadResult,
-  options: UploadOptions,
-  fragmentKey?: string
-): UploadResult {
-  if (fragmentKey || !options.password) return result;
-  return { ...result, password: options.password };
 }
 
 function CopyRow({
@@ -1148,7 +1133,6 @@ function UploadZoneInner() {
                 url: result.url,
                 filename: result.filename,
                 encrypted: result.encrypted,
-                password: result.password,
                 e2e,
               });
               return (

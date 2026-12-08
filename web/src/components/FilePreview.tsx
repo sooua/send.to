@@ -281,7 +281,6 @@ export default function FilePreview() {
     url: isE2E ? shareURL : info.url,
     filename: info.filename,
     encrypted: info.encrypted,
-    password: password || undefined,
     e2e: isE2E,
   });
 

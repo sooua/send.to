@@ -19,8 +19,6 @@ export interface ShareCommandInput {
   filename: string;
   /** Server-side OpenPGP encryption (X-Encrypt-Password). */
   encrypted: boolean;
-  /** Password for this upload. Omitted from history; only the live result has it. */
-  password?: string;
   /** Decrypt with the fragment key, not with X-Decrypt-Password. */
   e2e?: boolean;
 }
@@ -29,6 +27,9 @@ export interface ShareCommandInput {
  * The command a person can paste into a shell to get the file back.
  * End-to-end links use `send get`: curl drops the URL fragment, and the
  * server has never seen the key, so an X-Decrypt-Password header cannot work.
+ * The password is always a placeholder: this command sits next to the link and
+ * is copied and pasted together with it, so a real password here would travel
+ * in the same message as the link it is meant to protect.
  */
 export function downloadCommand(input: ShareCommandInput): string {
   if (input.e2e || isE2ELink(input.url)) {
@@ -39,8 +40,7 @@ export function downloadCommand(input: ShareCommandInput): string {
   const url = shellQuote(input.url);
 
   if (input.encrypted) {
-    const secret = input.password && input.password.length > 0 ? input.password : "<password>";
-    return `curl -H ${shellQuote(`X-Decrypt-Password: ${secret}`)} ${url} -o ${file}`;
+    return `curl -H ${shellQuote("X-Decrypt-Password: <password>")} ${url} -o ${file}`;
   }
 
   return `curl ${url} -o ${file}`;
