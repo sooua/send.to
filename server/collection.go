@@ -292,10 +292,10 @@ func sanitizeCollectionName(name string) string {
 // liveCollection loads a collection and drops members whose upload has gone.
 // A collection with nothing left in it is deleted and reported as missing,
 // so a stale link never renders an empty page.
-func (s *Server) liveCollection(w http.ResponseWriter, r *http.Request, collectionToken string) (*collectionData, bool) {
+func (s *Server) liveCollection(w http.ResponseWriter, r *http.Request, collectionToken string, pageOnMissing bool) (*collectionData, bool) {
 	data, err := s.readCollection(r.Context(), collectionToken)
 	if err != nil {
-		s.httpError(w, r, http.StatusNotFound, msgNotFound)
+		s.missingCollection(w, r, pageOnMissing)
 		return nil, false
 	}
 
@@ -314,7 +314,7 @@ func (s *Server) liveCollection(w http.ResponseWriter, r *http.Request, collecti
 			if err := s.storage.Delete(r.Context(), collectionToken, collectionObject); err != nil && !s.storage.IsNotExist(err) {
 				s.logger.Error("Could not delete an empty collection", "token", maskToken(collectionToken), "error", err)
 			}
-			s.httpError(w, r, http.StatusNotFound, msgNotFound)
+			s.missingCollection(w, r, pageOnMissing)
 			return nil, false
 		}
 
@@ -326,12 +326,32 @@ func (s *Server) liveCollection(w http.ResponseWriter, r *http.Request, collecti
 	return data, true
 }
 
+// missingCollection answers a collection that does not exist. A browser gets
+// the collection page so it can explain the link and offer a way back; curl
+// and the JSON fetch keep the plain 404.
+func (s *Server) missingCollection(w http.ResponseWriter, r *http.Request, pageOnMissing bool) {
+	if pageOnMissing && acceptsHTML(r.Header) {
+		if page := s.collectionPagePath(); page != "" {
+			body, err := os.ReadFile(page)
+			if err == nil {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-store")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write(body)
+				return
+			}
+		}
+	}
+
+	s.httpError(w, r, http.StatusNotFound, msgNotFound)
+}
+
 // collectionHandler answers a collection link: the landing page for a browser,
 // JSON for a program, one URL per line for a shell loop.
 func (s *Server) collectionHandler(w http.ResponseWriter, r *http.Request) {
 	collectionToken := mux.Vars(r)["token"]
 
-	data, ok := s.liveCollection(w, r, collectionToken)
+	data, ok := s.liveCollection(w, r, collectionToken, true)
 	if !ok {
 		return
 	}
@@ -384,7 +404,7 @@ func (s *Server) collectionPagePath() string {
 func (s *Server) collectionArchiveHandler(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 
-	data, ok := s.liveCollection(w, r, vars["token"])
+	data, ok := s.liveCollection(w, r, vars["token"], false)
 	if !ok {
 		return
 	}

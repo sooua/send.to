@@ -11,7 +11,10 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -162,6 +165,40 @@ func TestPutMaxUploadSize(t *testing.T) {
 	}
 }
 
+func TestMissingShareLinkServesPreview(t *testing.T) {
+	srvr, tmpDir := newTestServer(t)
+	defer os.RemoveAll(tmpDir)
+
+	pageDir := t.TempDir()
+	preview := filepath.Join(pageDir, "preview")
+	if err := os.MkdirAll(preview, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const marker = "preview-shell"
+	if err := os.WriteFile(filepath.Join(preview, "index.html"), []byte("<!doctype html>"+marker), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srvr.webPath = pageDir
+
+	req := httptest.NewRequest("GET", "/missing/notes.txt", nil)
+	req.Header.Set("Accept", "text/html")
+	req = mux.SetURLVars(req, map[string]string{"token": "missing", "filename": "notes.txt"})
+	w := httptest.NewRecorder()
+	srvr.previewHandler(w, req)
+
+	resp := w.Result()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status %d, want 404", resp.StatusCode)
+	}
+	if !strings.Contains(string(body), marker) {
+		t.Fatalf("body = %q, want the preview page", body)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", cc)
+	}
+}
+
 func TestHeadHandler(t *testing.T) {
 	srvr, tmpDir := newTestServer(t)
 	defer os.RemoveAll(tmpDir)
@@ -208,6 +245,9 @@ func TestHeadHandler(t *testing.T) {
 	}
 	if resp.Header.Get("X-Remaining-Days") == "" {
 		t.Error("X-Remaining-Days header not set")
+	}
+	if got := resp.Header.Get("X-Encrypted"); got != "0" {
+		t.Errorf("X-Encrypted = %q, want 0 for a plain file", got)
 	}
 }
 
@@ -604,6 +644,80 @@ func TestPutWithEncryption(t *testing.T) {
 	if string(downloaded) != fileContent {
 		t.Errorf("decrypted content = %q, want %q", string(downloaded), fileContent)
 	}
+
+	req3 := httptest.NewRequest("HEAD", "/"+tok+"/"+filename, nil)
+	req3 = mux.SetURLVars(req3, map[string]string{
+		"token":    tok,
+		"filename": filename,
+	})
+	w3 := httptest.NewRecorder()
+	srvr.headHandler(w3, req3)
+	if got := w3.Result().Header.Get("X-Encrypted"); got != "1" {
+		t.Errorf("X-Encrypted = %q, want 1", got)
+	}
+	if got := w3.Result().Header.Get("X-Original-Size"); got != strconv.Itoa(len(fileContent)) {
+		t.Errorf("X-Original-Size = %q, want %d", got, len(fileContent))
+	}
+	// The stored type is armor, not the file the sender uploaded. The header
+	// is what a preview can trust instead of guessing from text/plain.
+	if ct := w3.Result().Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+		t.Errorf("stored Content-Type = %q, want text/plain armor", ct)
+	}
+}
+
+func TestWrongPasswordDoesNotSpendDownload(t *testing.T) {
+	srvr, tmpDir := newTestServer(t)
+	defer os.RemoveAll(tmpDir)
+
+	fileContent := "one chance"
+	filename := "once.txt"
+	password := "correct-password"
+
+	req := httptest.NewRequest("PUT", "/"+filename, strings.NewReader(fileContent))
+	req.ContentLength = int64(len(fileContent))
+	req.Header.Set("X-Encrypt-Password", password)
+	req.Header.Set("Max-Downloads", "1")
+	req = mux.SetURLVars(req, map[string]string{"filename": filename})
+
+	w := httptest.NewRecorder()
+	srvr.putHandler(w, req)
+	if w.Result().StatusCode != http.StatusOK {
+		t.Fatalf("PUT status %d", w.Result().StatusCode)
+	}
+
+	body, _ := io.ReadAll(w.Result().Body)
+	parts := strings.Split(strings.TrimPrefix(strings.TrimSpace(string(body)), "http://"), "/")
+	tok := parts[len(parts)-2]
+
+	wrong := httptest.NewRequest("GET", "/"+tok+"/"+filename, nil)
+	wrong.Header.Set("X-Decrypt-Password", "nope")
+	wrong = mux.SetURLVars(wrong, map[string]string{"token": tok, "filename": filename})
+	ww := httptest.NewRecorder()
+	srvr.getHandler(ww, wrong)
+	if ww.Result().StatusCode == http.StatusOK {
+		t.Fatal("wrong password was treated as success")
+	}
+
+	head := httptest.NewRequest("HEAD", "/"+tok+"/"+filename, nil)
+	head = mux.SetURLVars(head, map[string]string{"token": tok, "filename": filename})
+	hw := httptest.NewRecorder()
+	srvr.headHandler(hw, head)
+	if hw.Result().StatusCode != http.StatusOK {
+		t.Fatalf("HEAD after a bad password returned %d; the download was spent", hw.Result().StatusCode)
+	}
+	if got := hw.Result().Header.Get("X-Remaining-Downloads"); got != "1" {
+		t.Errorf("X-Remaining-Downloads = %q, want 1 after a rejected password", got)
+	}
+
+	right := httptest.NewRequest("GET", "/"+tok+"/"+filename, nil)
+	right.Header.Set("X-Decrypt-Password", password)
+	right = mux.SetURLVars(right, map[string]string{"token": tok, "filename": filename})
+	rw := httptest.NewRecorder()
+	srvr.getHandler(rw, right)
+	got, _ := io.ReadAll(rw.Result().Body)
+	if string(got) != fileContent {
+		t.Fatalf("retry with the right password = %q, want %q (status %d)", got, fileContent, rw.Result().StatusCode)
+	}
 }
 
 func TestGetNonExistentFile(t *testing.T) {
@@ -742,5 +856,40 @@ func TestCheckMetadataJSON(t *testing.T) {
 	}
 	if result.DeletionToken != "deltoken" {
 		t.Errorf("DeletionToken = %q, want \"deltoken\"", result.DeletionToken)
+	}
+}
+
+func TestQRRejectsFragment(t *testing.T) {
+	srvr, tmpDir := newTestServer(t)
+	defer os.RemoveAll(tmpDir)
+
+	plain := "http://example.com/tok/file.txt"
+	req := httptest.NewRequest(http.MethodGet, "/qr?url="+url.QueryEscape(plain)+"&size=64", nil)
+	req.Host = "example.com"
+	w := httptest.NewRecorder()
+	srvr.qrHandler(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("plain status = %d, body %s", w.Code, w.Body.String())
+	}
+	if ct := w.Header().Get("Content-Type"); ct != "image/png" {
+		t.Fatalf("Content-Type = %q, want image/png", ct)
+	}
+
+	leaked := plain + "#k=supersecret"
+	req = httptest.NewRequest(http.MethodGet, "/qr?url="+url.QueryEscape(leaked)+"&size=64", nil)
+	req.Host = "example.com"
+	w = httptest.NewRecorder()
+	srvr.qrHandler(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("fragment status = %d, want 400", w.Code)
+	}
+	if strings.Contains(w.Header().Get("Content-Type"), "image/png") {
+		t.Fatal("fragment request rendered a PNG")
+	}
+	if cc := w.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", cc)
+	}
+	if bytes.Contains(w.Body.Bytes(), []byte("supersecret")) {
+		t.Fatal("error body echoed the fragment key")
 	}
 }
