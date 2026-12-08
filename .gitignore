@@ -53,5 +53,4 @@ web/blob-report/
 # Temp files
 .plan
 design-system/
-docs/*
-!docs/agent-handoffs/
+docs/
